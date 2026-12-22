@@ -7,10 +7,11 @@ on:
       - "src/Emulator/Peripherals/Peripherals/Wireless/NRF52840_Radio.cs"
       - "src/Emulator/Peripherals/Test/PeripheralsTests/NRF52840_RadioTests.cs"
       - "src/Emulator/Peripherals/Test/PeripheralsTests/PeripheralsTests.csproj"
-      - "src/Infrastructure.csproj"
       - ".github/workflows/radio-model-ci.yml"
   push:
-    branches: [ci/wp3-a1-radio-model]
+    branches:
+      - ci/wp3-a1-radio-model
+      - feature/wp3-a1-nrf52840-radio
   workflow_dispatch:
 
 permissions:
@@ -24,36 +25,58 @@ jobs:
   peripherals-tests:
     name: Release build and PeripheralsTests
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       GUI_DISABLED: "true"
+      RADIO_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+      # Bootstrap run validates the already-reviewed RADIO PR while this workflow
+      # is being introduced. Pull-request runs use the exact PR head dynamically.
+      RADIO_SHA: ${{ github.event.pull_request.head.sha || '6bea92f7a717522613df47bd572f4a074aaf6ed2' }}
     steps:
-      - name: Checkout repository and submodules
+      - name: Checkout workflow repository
         uses: actions/checkout@v4
         with:
+          path: fork
+          submodules: false
+
+      - name: Checkout Renode v1.17.1 integration tree and dependencies
+        uses: actions/checkout@v4
+        with:
+          repository: renode/renode
+          ref: v1.17.1
+          path: renode
           submodules: recursive
+
+      - name: Replace Infrastructure submodule with tested Fork commit
+        run: |
+          git -C renode/src/Infrastructure fetch --no-tags "https://github.com/${RADIO_REPO}.git" "${RADIO_SHA}"
+          git -C renode/src/Infrastructure checkout --detach FETCH_HEAD
+          git -C renode/src/Infrastructure submodule update --init --recursive
 
       - name: Set up .NET SDK
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
 
-      - name: Show toolchain
-        run: dotnet --info
+      - name: Show toolchain and pinned sources
+        run: |
+          dotnet --info
+          git -C renode rev-parse HEAD
+          git -C renode/src/Infrastructure rev-parse HEAD
 
       - name: Restore PeripheralsTests
-        run: dotnet restore src/Emulator/Peripherals/Test/PeripheralsTests/PeripheralsTests.csproj -p:GUI_DISABLED=true
+        run: dotnet restore renode/src/Infrastructure/src/Emulator/Peripherals/Test/PeripheralsTests/PeripheralsTests.csproj -p:GUI_DISABLED=true
 
       - name: Build Infrastructure (Release)
-        run: dotnet build src/Infrastructure.csproj --configuration Release --no-restore -p:GUI_DISABLED=true
+        run: dotnet build renode/src/Infrastructure/src/Infrastructure.csproj --configuration Release --no-restore -p:GUI_DISABLED=true
 
       - name: Run complete PeripheralsTests suite
-        run: dotnet test src/Emulator/Peripherals/Test/PeripheralsTests/PeripheralsTests.csproj --configuration Release --no-restore -p:GUI_DISABLED=true --logger "trx;LogFileName=PeripheralsTests.trx"
+        run: dotnet test renode/src/Infrastructure/src/Emulator/Peripherals/Test/PeripheralsTests/PeripheralsTests.csproj --configuration Release --no-restore -p:GUI_DISABLED=true --logger "trx;LogFileName=PeripheralsTests.trx"
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: peripherals-tests-trx
-          path: "**/PeripheralsTests.trx"
+          path: "renode/**/*.trx"
           if-no-files-found: warn
