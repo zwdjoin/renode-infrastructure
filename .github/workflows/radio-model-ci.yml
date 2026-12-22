@@ -53,6 +53,23 @@ jobs:
           git -C renode/src/Infrastructure checkout --detach FETCH_HEAD
           git -C renode/src/Infrastructure submodule update --init --recursive
 
+      - name: Generate Renode build properties
+        working-directory: renode
+        shell: bash
+        run: |
+          # Match the generated MSBuild property files from build.sh without
+          # invoking the full native/solution build pipeline.
+          mkdir -p lib/termsharp/xwt/Xwt.WPF
+          cat > Directory.Build.targets <<'EOF'
+          <Project>
+            <PropertyGroup>
+              <TargetFrameworks>net10.0</TargetFrameworks>
+              <EnableWindowsTargeting>true</EnableWindowsTargeting>
+            </PropertyGroup>
+          </Project>
+          EOF
+          cp Directory.Build.targets lib/termsharp/xwt/Xwt.WPF/Directory.Build.props
+
       - name: Set up .NET SDK
         uses: actions/setup-dotnet@v4
         with:
