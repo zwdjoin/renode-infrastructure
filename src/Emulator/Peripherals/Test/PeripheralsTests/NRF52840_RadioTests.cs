@@ -29,7 +29,14 @@ namespace Antmicro.Renode.PeripheralsTests
         [TearDown]
         public void TearDown()
         {
-            emulation.Dispose();
+            if(ReferenceEquals(EmulationManager.Instance.CurrentEmulation, emulation))
+            {
+                EmulationManager.Instance.CurrentEmulation = new Emulation();
+            }
+            else
+            {
+                emulation.Dispose();
+            }
         }
 
         [Test]
@@ -69,6 +76,69 @@ namespace Antmicro.Renode.PeripheralsTests
 
             Assert.AreEqual(1, radio.ReadDoubleWord(0x148));
             Assert.AreEqual(0, radio.ReadDoubleWord(0x144));
+        }
+
+        [Test]
+        public void ShouldReportCCABusyForFrameReceivedFromWirelessMedium()
+        {
+            var peerRadio = new NRF52840_Radio(machine);
+            machine.SystemBus.Register(peerRadio, new Antmicro.Renode.Peripherals.Bus.BusRangeRegistration(0x2000, 0x1000));
+
+            var medium = new IEEE802_15_4Medium();
+            medium.AttachTo(radio);
+            medium.AttachTo(peerRadio);
+            EmulationManager.Instance.CurrentEmulation = emulation;
+
+            var peerMemory = new MappedMemory(machine, 0x100);
+            machine.GetSystemBus(peerRadio).Register(peerMemory, new Antmicro.Renode.Peripherals.Bus.BusRangeRegistration(0, 0x100));
+            peerMemory.WriteByte(0, 18); // PHR length: 16-byte PSDU + 2-byte FCS
+            byte[] psdu =
+            {
+                0x61, 0x88, 0x07, 0xFE, 0xCA, 0x02, 0x00, 0x01, 0x00,
+                (byte)'U', (byte)'I', (byte)'M', (byte)'-', (byte)'R', (byte)'E', (byte)'Q'
+            };
+            for(var i = 0; i < psdu.Length; ++i)
+            {
+                peerMemory.WriteByte(i + 1, psdu[i]);
+            }
+
+            radio.WriteDoubleWord(0x510, 15); // IEEE 802.15.4
+            radio.WriteDoubleWord(0x004, 1); // RXEN -> RXIDLE
+            peerRadio.WriteDoubleWord(0x510, 15); // IEEE 802.15.4
+            peerRadio.WriteDoubleWord(0x504, 0); // PACKETPTR
+            peerRadio.WriteDoubleWord(0x514, (1u << 26) | 8); // CRCINC | LFLEN=8
+            peerRadio.WriteDoubleWord(0x518, 0x00000040); // MAXLEN=64
+            peerRadio.WriteDoubleWord(0x200, 1u << 1); // END_DISABLE
+
+            var deliveredFrames = 0;
+            medium.FrameTransmitted += (_, _, _, frame) =>
+            {
+                Assert.AreEqual(0x61, frame[2]);
+                Assert.AreEqual(0x88, frame[3]);
+                ++deliveredFrames;
+            };
+
+            for(var trial = 0; trial < 3; ++trial)
+            {
+                radio.WriteDoubleWord(0x144, 0); // clear CCAIDLE
+                radio.WriteDoubleWord(0x148, 0); // clear CCABUSY
+                peerRadio.WriteDoubleWord(0x000, 1); // TXEN
+                peerRadio.WriteDoubleWord(0x008, 1); // START; WirelessMedium sends a real frame
+                radio.WriteDoubleWord(0x02C, 1); // CCASTART during the peer transmission
+                emulation.RunFor(TimeInterval.FromMicroseconds(128));
+
+                Assert.AreEqual(1, radio.ReadDoubleWord(0x148), $"CCA trial {trial + 1} should be busy");
+                Assert.AreEqual(0, radio.ReadDoubleWord(0x144));
+
+                emulation.RunFor(TimeInterval.FromMicroseconds(700)); // finish RX and peer TX
+                radio.WriteDoubleWord(0x148, 0); // clear the previous CCABUSY event
+                radio.WriteDoubleWord(0x02C, 1); // CCASTART after the peer stops
+                emulation.RunFor(TimeInterval.FromMicroseconds(128));
+                Assert.AreEqual(1, radio.ReadDoubleWord(0x144), $"CCA trial {trial + 1} should be idle after TX");
+                Assert.AreEqual(0, radio.ReadDoubleWord(0x148));
+            }
+
+            Assert.AreEqual(3, deliveredFrames);
         }
 
         [Test]
