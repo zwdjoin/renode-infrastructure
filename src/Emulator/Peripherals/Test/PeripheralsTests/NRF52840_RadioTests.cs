@@ -142,6 +142,46 @@ namespace Antmicro.Renode.PeripheralsTests
         }
 
         [Test]
+        public void ShouldDeliver802154AckFrameOverWirelessMedium()
+        {
+            var peerRadio = new NRF52840_Radio(machine);
+            machine.SystemBus.Register(peerRadio, new Antmicro.Renode.Peripherals.Bus.BusRangeRegistration(0x2000, 0x1000));
+
+            var medium = new IEEE802_15_4Medium();
+            medium.AttachTo(radio);
+            medium.AttachTo(peerRadio);
+            EmulationManager.Instance.CurrentEmulation = emulation;
+
+            var peerMemory = new MappedMemory(machine, 0x100);
+            machine.GetSystemBus(peerRadio).Register(peerMemory, new Antmicro.Renode.Peripherals.Bus.BusRangeRegistration(0, 0x100));
+            peerMemory.WriteByte(0, 5); // ACK PSDU (FCF + sequence + FCS)
+            peerMemory.WriteByte(1, 0x02); // ACK frame type
+            peerMemory.WriteByte(2, 0x00);
+            peerMemory.WriteByte(3, 0x07); // sequence number
+
+            radio.WriteDoubleWord(0x510, 15); // IEEE 802.15.4
+            radio.WriteDoubleWord(0x004, 1); // RXEN
+            radio.WriteDoubleWord(0x008, 1); // START
+            peerRadio.WriteDoubleWord(0x510, 15); // IEEE 802.15.4
+            peerRadio.WriteDoubleWord(0x504, 0); // PACKETPTR
+            peerRadio.WriteDoubleWord(0x514, (1u << 26) | 8); // CRCINC | LFLEN=8
+            peerRadio.WriteDoubleWord(0x518, 0x00000040); // MAXLEN=64
+
+            byte[] deliveredAck = null;
+            medium.FrameTransmitted += (_, _, _, frame) => deliveredAck = frame;
+            peerRadio.WriteDoubleWord(0x000, 1); // TXEN
+            peerRadio.WriteDoubleWord(0x008, 1); // START
+            emulation.RunFor(TimeInterval.FromMicroseconds(400));
+
+            Assert.IsNotNull(deliveredAck);
+            Assert.AreEqual(5, deliveredAck[1]); // PHR length
+            Assert.AreEqual(0x02, deliveredAck[2]);
+            Assert.AreEqual(0x00, deliveredAck[3]);
+            Assert.AreEqual(0x07, deliveredAck[4]);
+            Assert.AreEqual(1, radio.ReadDoubleWord(0x10C)); // receiver END
+        }
+
+        [Test]
         public void ShouldReportBusyWhenShortFrameEndsDuringCCAWindow()
         {
             var memory = new MappedMemory(machine, 0x100);
