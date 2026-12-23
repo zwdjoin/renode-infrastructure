@@ -51,9 +51,16 @@ namespace Antmicro.Renode.PeripheralsTests
             Assert.Greater(beforeShutdown, 0);
 
             timer.WriteDoubleWord(0x010, 1); // SHUTDOWN
+            timer.WriteDoubleWord(0x04C, 1); // CAPTURE3
+            Assert.AreEqual(0, timer.ReadDoubleWord(0x54C));
             emulation.RunFor(TimeInterval.FromMicroseconds(100));
             timer.WriteDoubleWord(0x04C, 1); // CAPTURE3
-            Assert.AreEqual(beforeShutdown, timer.ReadDoubleWord(0x54C));
+            Assert.AreEqual(0, timer.ReadDoubleWord(0x54C));
+
+            timer.WriteDoubleWord(0x000, 1); // START
+            emulation.RunFor(TimeInterval.FromMicroseconds(5));
+            timer.WriteDoubleWord(0x04C, 1); // CAPTURE3
+            Assert.Greater(timer.ReadDoubleWord(0x54C), 0);
         }
 
         [Test]

@@ -97,6 +97,10 @@ namespace Antmicro.Renode.Peripherals.Timers
                     if(value)
                     {
                         StopTimer();
+                        foreach(var timer in innerTimers)
+                        {
+                            timer.Value = 0;
+                        }
                     }
                 })
                 .WithReservedBits(1, 31)
