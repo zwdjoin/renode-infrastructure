@@ -87,11 +87,18 @@ namespace Antmicro.Renode.Peripherals.Timers
                 {
                     if(value)
                     {
-                        timerRunning = false;
-                        foreach(var timer in innerTimers)
-                        {
-                            timer.Enabled = false;
-                        }
+                        StopTimer();
+                    }
+                })
+                .WithReservedBits(1, 31)
+            ;
+
+            Register.Shutdown.Define(this)
+                .WithFlag(0, FieldMode.Write, name: "TASKS_SHUTDOWN", writeCallback: (_, value) =>
+                {
+                    if(value)
+                    {
+                        StopTimer();
                     }
                 })
                 .WithReservedBits(1, 31)
@@ -222,6 +229,15 @@ namespace Antmicro.Renode.Peripherals.Timers
             eventCompareEnabled[idx].Value = false;
             UpdateInterrupts();
             innerTimers[idx].Compare = value;
+        }
+
+        private void StopTimer()
+        {
+            timerRunning = false;
+            foreach(var timer in innerTimers)
+            {
+                timer.Enabled = false;
+            }
         }
 
         private void UpdateInterrupts()
