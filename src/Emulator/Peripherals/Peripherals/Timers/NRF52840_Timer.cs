@@ -27,6 +27,7 @@ namespace Antmicro.Renode.Peripherals.Timers
             this.numberOfEvents = numberOfEvents;
 
             this.eventCompareEnabled = new IFlagRegisterField[numberOfEvents];
+            timerStopShortcuts = new IFlagRegisterField[numberOfEvents];
             innerTimers = new ComparingTimer[numberOfEvents];
             for(var i = 0u; i < innerTimers.Length; i++)
             {
@@ -34,10 +35,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                 innerTimers[j] = new ComparingTimer(machine.ClockSource, InitialFrequency, this, $"compare{j}", eventEnabled: true);
                 innerTimers[j].CompareReached += () =>
                 {
-                    this.Log(LogLevel.Noisy, "Compare Reached on CC{0} is {1}", j, innerTimers[j].Compare);
-                    eventCompareEnabled[j].Value = true;
-                    EventTriggered?.Invoke((uint)Register.Compare0EventPending + 0x4u * j);
-                    UpdateInterrupts();
+                    TriggerCompare((int)j);
                 };
             }
 
@@ -87,10 +85,21 @@ namespace Antmicro.Renode.Peripherals.Timers
                 {
                     if(value)
                     {
-                        timerRunning = false;
+                        StopTimer();
+                    }
+                })
+                .WithReservedBits(1, 31)
+            ;
+
+            Register.Shutdown.Define(this)
+                .WithFlag(0, FieldMode.Write, name: "TASKS_SHUTDOWN", writeCallback: (_, value) =>
+                {
+                    if(value)
+                    {
+                        StopTimer();
                         foreach(var timer in innerTimers)
                         {
-                            timer.Enabled = false;
+                            timer.Value = 0;
                         }
                     }
                 })
@@ -118,8 +127,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                             timer.Value++;
                             if(timer.Compare == timer.Value)
                             {
-                                eventCompareEnabled[i].Value = true;
-                                UpdateInterrupts();
+                                TriggerCompare(i);
                             }
                             i++;
                         }
@@ -151,6 +159,12 @@ namespace Antmicro.Renode.Peripherals.Timers
                     })
                     .WithReservedBits(1, 31);
             });
+
+            Register.Shortcuts.Define(this)
+                .WithReservedBits(0, 8)
+                .WithFlags(8, numberOfEvents, out timerStopShortcuts, FieldMode.Read | FieldMode.Write, name: "COMPARE_STOP")
+                .WithReservedBits(8 + numberOfEvents, 24 - numberOfEvents)
+            ;
 
             Register.Compare0EventPending.DefineMany(this, (uint)numberOfEvents, setup: (register, idx) =>
             {
@@ -224,6 +238,27 @@ namespace Antmicro.Renode.Peripherals.Timers
             innerTimers[idx].Compare = value;
         }
 
+        private void StopTimer()
+        {
+            timerRunning = false;
+            foreach(var timer in innerTimers)
+            {
+                timer.Enabled = false;
+            }
+        }
+
+        private void TriggerCompare(int idx)
+        {
+            this.Log(LogLevel.Noisy, "Compare Reached on CC{0} is {1}", idx, innerTimers[idx].Compare);
+            eventCompareEnabled[idx].Value = true;
+            EventTriggered?.Invoke((uint)Register.Compare0EventPending + 0x4u * (uint)idx);
+            UpdateInterrupts();
+            if(timerStopShortcuts[idx].Value)
+            {
+                StopTimer();
+            }
+        }
+
         private void UpdateInterrupts()
         {
             var flag = false;
@@ -242,6 +277,7 @@ namespace Antmicro.Renode.Peripherals.Timers
         private bool timerRunning;
 
         private readonly IFlagRegisterField[] eventCompareEnabled;
+        private IFlagRegisterField[] timerStopShortcuts;
 
         private readonly ComparingTimer[] innerTimers;
 
