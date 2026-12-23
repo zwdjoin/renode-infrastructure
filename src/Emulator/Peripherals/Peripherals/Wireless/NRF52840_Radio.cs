@@ -34,6 +34,10 @@ namespace Antmicro.Renode.Peripherals.Wireless
         public override void Reset()
         {
             radioState = State.Disabled;
+            ccaRunning = false;
+            radioBusyUntil = TimeInterval.Empty;
+            ++ccaGeneration;
+            ++radioOperationGeneration;
             interruptManager.Reset();
             base.Reset();
             addressPrefixes = new byte[8];
@@ -59,11 +63,20 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
             var dataAddress = (uint)packetPointer.Value;
             BusController.WriteBytes(frame, address: dataAddress, startingIndex: addressLength, count: headerLengthInRAM);
-            var payloadLength = Math.Min(frame[addressLength + (int)s0Length.Value], (byte)maxPacketLength.Value);
-            BusController.WriteBytes(frame, address: (ulong)(dataAddress + headerLengthInRAM), startingIndex: addressLength + headerLengthInAir, count: payloadLength);
+            var crcLen = IsIEEE802154Mode ? 2 : 4;
+            var payloadLengthOnAir = Math.Min(frame[addressLength + (int)s0Length.Value], (byte)maxPacketLength.Value);
+            var payloadLengthInRAM = GetPayloadLengthInRAM(payloadLengthOnAir, (uint)crcLen);
+            BusController.WriteBytes(frame, address: (ulong)(dataAddress + headerLengthInRAM), startingIndex: addressLength + headerLengthInAir, count: payloadLengthInRAM);
 
-            var crcLen = 4;
-            ScheduleRadioEvents((uint)(headerLengthInAir + payloadLength + crcLen));
+            var packetLength = (uint)(headerLengthInAir + payloadLengthOnAir + (crcIncludedInLength.Value ? 0 : crcLen));
+            var timeSource = Machine.LocalTimeSource;
+            radioBusyUntil = timeSource.ElapsedVirtualTime + GetAirTime(packetLength);
+            if(ccaRunning && timeSource.ElapsedVirtualTime < ccaEndTime)
+            {
+                ccaBusyObserved = true;
+            }
+            radioState = State.Rx;
+            ScheduleRadioEvents(packetLength, receiving: true);
         }
 
         public int Channel
@@ -126,6 +139,9 @@ namespace Antmicro.Renode.Peripherals.Wireless
             DefineTask(Registers.Start, Start, "TASKS_START");
 
             DefineTask(Registers.Disable, Disable, "TASKS_DISABLE");
+            DefineTask(Registers.Stop, Stop, "TASKS_STOP");
+            DefineTask(Registers.CCAStart, CCAStart, "TASKS_CCASTART");
+            DefineTask(Registers.CCAStop, CCAStop, "TASKS_CCASTOP");
 
             DefineEvent(Registers.Ready, () => this.Log(LogLevel.Error, "Trying to trigger READY event, not supported"), Events.Ready, "EVENTS_READY");
             DefineEvent(Registers.AddressSentOrReceived, () => this.Log(LogLevel.Error, "Trying to trigger ADDRESS event, not supported"), Events.Address, "EVENTS_ADDRESS");
@@ -134,8 +150,14 @@ namespace Antmicro.Renode.Peripherals.Wireless
             DefineEvent(Registers.BitCounterMatch, () => this.Log(LogLevel.Error, "Trying to trigger BCMATCH event, not supported"), Events.BitCountMatch, "EVENTS_BCMATCH");
             DefineEvent(Registers.RSSIEnd, () => this.Log(LogLevel.Error, "Trying to trigger RSSIEnd event, not supported"), Events.RSSIEnd, "EVENTS_RSSIEND");
             DefineEvent(Registers.CRCOk, () => this.Log(LogLevel.Error, "Trying to trigger CRCOk event, not supported"), Events.CRCOk, "EVENTS_CRCOK");
+            DefineEvent(Registers.CRCError, () => { }, Events.CRCError, "EVENTS_CRCERROR");
+            DefineEvent(Registers.Sync, () => { }, Events.Sync, "EVENTS_SYNC");
 
             DefineEvent(Registers.RadioDisabled, Disable, Events.Disabled, "EVENTS_DISABLED");
+            DefineEvent(Registers.CCAIdle, () => { }, Events.CCAIdle, "EVENTS_CCAIDLE");
+            DefineEvent(Registers.CCABusy, () => { }, Events.CCABusy, "EVENTS_CCABUSY");
+            DefineEvent(Registers.CCAStopped, () => { }, Events.CCAStopped, "EVENTS_CCASTOPPED");
+            DefineEvent(Registers.PHYEnd, () => { }, Events.PHYEnd, "EVENTS_PHYEND");
 
             DefineEvent(Registers.TxReady, TxEnable, Events.TxReady, "EVENTS_TXREADY");
 
@@ -194,7 +216,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
             ;
 
             Registers.Mode.Define(this, name: "MODE")
-                .WithValueField(0, 4, name: "MODE") // just RW
+                .WithValueField(0, 4, out mode, name: "MODE")
                 .WithReservedBits(4, 24)
             ;
 
@@ -289,9 +311,9 @@ namespace Antmicro.Renode.Peripherals.Wireless
             Registers.CCAControl.Define(this, 0x052D0000, name: "CCACTRL")
                 .WithEnumField(0, 3, out ccaMode, name: "CCAMODE")
                 .WithReservedBits(3, 5)
-                .WithTag("CCAEDTHRES", 8, 8)
-                .WithTag("CCACORRTHRES", 16, 8)
-                .WithTag("CCACORRCNT", 24, 8)
+                .WithValueField(8, 8, out ccaEnergyDetectionThreshold, name: "CCAEDTHRES")
+                .WithValueField(16, 8, out ccaCorrelationThreshold, name: "CCACORRTHRES")
+                .WithValueField(24, 8, out ccaCorrelationCount, name: "CCACORRCNT")
             ;
 
             Registers.PowerControl.Define(this, 1, name: "POWER")
@@ -314,10 +336,132 @@ namespace Antmicro.Renode.Peripherals.Wireless
             interruptManager.SetInterrupt(@event);
             events[(int)@event].Value = true;
             EventTriggered?.Invoke((uint)@event * 4 + 0x100);
+
+            switch(@event)
+            {
+                case Events.CCAIdle:
+                    if(shorts.CCAIdleTxEnable.Value)
+                    {
+                        TxEnable();
+                    }
+                    if(shorts.CCAIdleStop.Value)
+                    {
+                        Stop();
+                    }
+                    break;
+                case Events.RxReady:
+                    if(shorts.RxReadyCCAStart.Value)
+                    {
+                        CCAStart();
+                    }
+                    break;
+                case Events.CCABusy:
+                    if(shorts.CCABusyDisable.Value)
+                    {
+                        Disable();
+                    }
+                    break;
+                case Events.PHYEnd:
+                    if(shorts.PHYEndDisable.Value)
+                    {
+                        Disable();
+                    }
+                    else if(shorts.PHYEndStart.Value && radioState == State.TxIdle)
+                    {
+                        Start();
+                    }
+                    break;
+                case Events.End:
+                    if(shorts.EndStart.Value)
+                    {
+                        Start();
+                    }
+                    break;
+            }
+        }
+
+        private bool IsIEEE802154Mode => mode.Value == IEEE802154Mode;
+
+        private TimeInterval GetAirTime(uint packetLength)
+        {
+            // IEEE 802.15.4 at 2.4 GHz uses 16 us symbols and four bits per symbol.
+            // packetLength includes the one-byte PHR and the PSDU/FCS. Add the 4-byte
+            // preamble and one-byte SFD, which precede the PHR on air.
+            return IsIEEE802154Mode
+                ? TimeInterval.FromMicroseconds((ulong)(packetLength + 5) * 32)
+                : TimeInterval.FromMicroseconds((ulong)packetLength * 8);
+        }
+
+        private void Stop()
+        {
+            if(ccaRunning)
+            {
+                CCAStop();
+            }
+            if(radioState == State.Rx || radioState == State.Tx)
+            {
+                ++radioOperationGeneration;
+                radioState = radioState == State.Rx ? State.RxIdle : State.TxIdle;
+            }
+        }
+
+        private void CCAStart()
+        {
+            if(radioState != State.RxIdle || ccaRunning)
+            {
+                this.Log(LogLevel.Warning, "Ignoring CCASTART while RADIO is not RXIDLE or CCA is already running");
+                return;
+            }
+
+            ccaRunning = true;
+            var generation = ++ccaGeneration;
+            var timeSource = Machine.LocalTimeSource;
+            ccaBusyObserved = radioBusyUntil > timeSource.ElapsedVirtualTime;
+            ccaEndTime = timeSource.ElapsedVirtualTime + TimeInterval.FromMicroseconds(128); // 8 symbols
+            timeSource.ExecuteInSyncedState(_ =>
+            {
+                if(!ccaRunning || generation != ccaGeneration)
+                {
+                    return;
+                }
+                ccaRunning = false;
+                // The wireless-medium abstraction supplies frames, not RSSI samples. A
+                // frame currently on air is the model's repeatable busy signal. Energy-only
+                // noise and CCACTRL threshold tuning cannot be represented by this interface;
+                // the mode and thresholds are retained for register readback but do not alter
+                // this packet-presence based result.
+                if(ccaBusyObserved || radioBusyUntil > timeSource.ElapsedVirtualTime)
+                {
+                    SetEvent(Events.CCABusy);
+                }
+                else
+                {
+                    SetEvent(Events.CCAIdle);
+                }
+            }, new TimeStamp(ccaEndTime, timeSource.Domain));
+        }
+
+        private void CCAStop()
+        {
+            if(!ccaRunning)
+            {
+                return;
+            }
+            ccaRunning = false;
+            ++ccaGeneration;
+            ccaBusyObserved = false;
+            SetEvent(Events.CCAStopped);
         }
 
         private void Disable()
         {
+            ++radioOperationGeneration;
+            if(ccaRunning)
+            {
+                ccaRunning = false;
+                ccaBusyObserved = false;
+                ++ccaGeneration;
+            }
             radioState = State.Disabled;
             SetEvent(Events.Disabled);
             LogUnhandledShort(shorts.DisabledRSSIStop, nameof(shorts.DisabledRSSIStop));
@@ -418,8 +562,23 @@ namespace Antmicro.Renode.Peripherals.Wireless
             return ret;
         }
 
+        private byte GetPayloadLengthInRAM(byte payloadLengthOnAir, uint crcLength)
+        {
+            if(!crcIncludedInLength.Value)
+            {
+                return payloadLengthOnAir;
+            }
+            if(payloadLengthOnAir < crcLength)
+            {
+                this.Log(LogLevel.Warning, "Packet length ({0}) is shorter than the configured CRC ({1})", payloadLengthOnAir, crcLength);
+                return 0;
+            }
+            return (byte)(payloadLengthOnAir - crcLength);
+        }
+
         private void SendPacket()
         {
+            radioState = State.Tx;
             var dataAddress = (uint)packetPointer.Value;
             var headerLengthInAir = HeaderLengthInAir();
             var addressLength = (int)baseAddressLength.Value + 1;
@@ -434,45 +593,50 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
             BusController.ReadBytes(dataAddress, headerLengthInRAM, data, addressLength);
             this.Log(LogLevel.Noisy, "Header: {0} S0 {1} Length {2} S1 {3} s1inc {4}", Misc.PrettyPrintCollectionHex(data), s0Length.Value, lengthFieldLength.Value, s1Length.Value, s1Include.Value);
-            var payloadLength = data[addressLength + (uint)s0Length.Value];
-            if(payloadLength > maxPacketLength.Value)
+            var payloadLengthOnAir = data[addressLength + (uint)s0Length.Value];
+            if(payloadLengthOnAir > maxPacketLength.Value)
             {
-                this.Log(LogLevel.Error, "Payload length ({0}) longer than the max packet length ({1}), trimming...", payloadLength, maxPacketLength.Value);
-                payloadLength = (byte)maxPacketLength.Value;
+                this.Log(LogLevel.Error, "Payload length ({0}) longer than the max packet length ({1}), trimming...", payloadLengthOnAir, maxPacketLength.Value);
+                payloadLengthOnAir = (byte)maxPacketLength.Value;
             }
-            BusController.ReadBytes((ulong)(dataAddress + headerLengthInRAM), payloadLength, data, addressLength + headerLengthInAir);
+            var crcLen = IsIEEE802154Mode ? 2u : 4u;
+            var payloadLengthInRAM = GetPayloadLengthInRAM(payloadLengthOnAir, crcLen);
+            BusController.ReadBytes((ulong)(dataAddress + headerLengthInRAM), payloadLengthInRAM, data, addressLength + headerLengthInAir);
             this.Log(LogLevel.Noisy, "Data: {0} Maxlen {1} statlen {2}", Misc.PrettyPrintCollectionHex(data), maxPacketLength.Value, staticLength.Value);
 
             FrameSent?.Invoke(this, data);
 
-            var crcLen = 4;
-            ScheduleRadioEvents((uint)(headerLengthInAir + payloadLength + crcLen));
+            var packetLength = (uint)(headerLengthInAir + payloadLengthOnAir + (crcIncludedInLength.Value ? 0 : crcLen));
+            radioBusyUntil = Machine.LocalTimeSource.ElapsedVirtualTime + GetAirTime(packetLength);
+            ScheduleRadioEvents(packetLength);
 
-            LogUnhandledShort(shorts.EndStart, nameof(shorts.EndStart)); // not sure how to support it. It's instant from our perspective.
         }
 
-        private void ScheduleRadioEvents(uint packetLen)
+        private void ScheduleRadioEvents(uint packetLen, bool receiving = false)
         {
             var timeSource = Machine.LocalTimeSource;
             var now = timeSource.ElapsedVirtualTime;
 
-            // @note  Transmit times assume 1M PHY. Low level BLE firmware
-            //        usually takes into account the active phy when calculating
-            //        timing delays, so we might need to do that.
+            var airTime = GetAirTime(packetLen);
 
             // Bit-counter
             var bcMatchTime = now + TimeInterval.FromMicroseconds(bitCountCompare.Value);
             var bcMatchTimeStamp = new TimeStamp(bcMatchTime, timeSource.Domain);
 
             // End event
-            var endTime = now + TimeInterval.FromMicroseconds((uint)(packetLen) * 8);
+            var endTime = now + airTime;
             var endTimeStamp = new TimeStamp(endTime, timeSource.Domain);
+            var operationGeneration = ++radioOperationGeneration;
 
             var disableTime = endTime + TimeInterval.FromMicroseconds(10);
             var disableTimeStamp = new TimeStamp(disableTime, timeSource.Domain);
 
             // Address modelled as happening immediatley and serves as anchor
             // point for other events. RIOT triggers IRQ from it.
+            if(receiving && IsIEEE802154Mode)
+            {
+                SetEvent(Events.Sync);
+            }
             SetEvent(Events.Address);
 
             // RSSI sample period is 0.25 us. Acceptable to model as happening
@@ -491,24 +655,35 @@ namespace Antmicro.Renode.Peripherals.Wireless
             {
                 timeSource.ExecuteInSyncedState(_ =>
                 {
-                    SetEvent(Events.BitCountMatch);
+                    if(operationGeneration == radioOperationGeneration)
+                    {
+                        SetEvent(Events.BitCountMatch);
+                    }
                 }, bcMatchTimeStamp);
             }
 
-            // Schedule "end" events all at once, simulating the transmision time
-            // as 8 microseconds-per-byte. Timing distinction between events here doesn't
-            // seem important
+            // The model does not split address/payload events across the physical frame,
+            // but END/PHYEND occur at the mode-specific end of airtime.
             timeSource.ExecuteInSyncedState(_ =>
             {
+                if(operationGeneration != radioOperationGeneration)
+                {
+                    return;
+                }
+                radioState = receiving ? State.RxIdle : State.TxIdle;
                 SetEvent(Events.Payload);
                 SetEvent(Events.End);
                 SetEvent(Events.CRCOk);
+                if(IsIEEE802154Mode && !receiving)
+                {
+                    SetEvent(Events.PHYEnd);
+                }
             }, endTimeStamp);
 
             // BLE stacks use disabled event as common processing trigger.
             timeSource.ExecuteInSyncedState(_ =>
             {
-                if(shorts.EndDisable.Value)
+                if(operationGeneration == radioOperationGeneration && shorts.EndDisable.Value)
                 {
                     Disable();
                 }
@@ -534,6 +709,12 @@ namespace Antmicro.Renode.Peripherals.Wireless
         }
 
         private State radioState;
+        private bool ccaRunning;
+        private bool ccaBusyObserved;
+        private TimeInterval ccaEndTime;
+        private uint ccaGeneration;
+        private uint radioOperationGeneration;
+        private TimeInterval radioBusyUntil;
         private byte[] addressPrefixes;
         private Shorts shorts;
         private IFlagRegisterField crcIncludedInLength;
@@ -550,6 +731,9 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IValueRegisterField crcPolynomial;
         private IValueRegisterField crcInitialValue;
         private IEnumRegisterField<CCAMode> ccaMode;
+        private IValueRegisterField ccaEnergyDetectionThreshold;
+        private IValueRegisterField ccaCorrelationThreshold;
+        private IValueRegisterField ccaCorrelationCount;
 
         private IValueRegisterField bitCountCompare;
         private IValueRegisterField termLength;
@@ -562,6 +746,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
         private IFlagRegisterField frequencyMap;
         private IValueRegisterField frequency;
         private IValueRegisterField packetPointer;
+        private IValueRegisterField mode;
 
         private readonly IFlagRegisterField[] events;
         private readonly InterruptManager<Events> interruptManager;
@@ -613,6 +798,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
         };
 
         private const int DefaultRSSISample = 10;
+        private const uint IEEE802154Mode = 15;
 
         private struct Shorts
         {
