@@ -81,6 +81,16 @@ jobs:
           git -C renode rev-parse HEAD
           git -C renode/src/Infrastructure rev-parse HEAD
 
+      - name: Fetch Renode external resources
+        working-directory: renode
+        shell: bash
+        run: |
+          # Mirrors tools/building/fetch_libraries.sh for the pinned v1.17.1 tree.
+          git clone --depth=1 --single-branch --branch=master \
+            https://github.com/renode/renode-resources.git lib/resources
+          test -d lib/resources/libraries
+          test -d lib/resources/nuget
+
       - name: Restore PeripheralsTests
         run: dotnet restore renode/src/Infrastructure/src/Emulator/Peripherals/Test/PeripheralsTests/PeripheralsTests.csproj -p:GUI_DISABLED=true
 
