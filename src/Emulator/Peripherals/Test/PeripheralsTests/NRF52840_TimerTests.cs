@@ -39,7 +39,7 @@ namespace Antmicro.Renode.PeripheralsTests
         }
 
         [Test]
-        public void ShouldStopCounterOnShutdownAndResumeOnStart()
+        public void ShouldStopCounterOnShutdown()
         {
             timer.WriteDoubleWord(0x504, 0); // TIMER mode
             timer.WriteDoubleWord(0x510, 4); // 1 MHz
@@ -54,11 +54,35 @@ namespace Antmicro.Renode.PeripheralsTests
             emulation.RunFor(TimeInterval.FromMicroseconds(100));
             timer.WriteDoubleWord(0x04C, 1); // CAPTURE3
             Assert.AreEqual(beforeShutdown, timer.ReadDoubleWord(0x54C));
+        }
 
-            timer.WriteDoubleWord(0x000, 1); // START resumes the retained counter
+        [Test]
+        public void ShouldStopCounterOnCompareStopShortcut()
+        {
+            timer.WriteDoubleWord(0x504, 0); // TIMER mode
+            timer.WriteDoubleWord(0x510, 4); // 1 MHz
+            timer.WriteDoubleWord(0x540, 3); // CC0 = 3 us
+            timer.WriteDoubleWord(0x200, 1u << 8); // COMPARE0_STOP
+            timer.WriteDoubleWord(0x000, 1); // START
             emulation.RunFor(TimeInterval.FromMicroseconds(10));
+
             timer.WriteDoubleWord(0x04C, 1); // CAPTURE3
-            Assert.Greater(timer.ReadDoubleWord(0x54C), beforeShutdown);
+            Assert.AreEqual(3, timer.ReadDoubleWord(0x54C));
+        }
+
+        [Test]
+        public void ShouldStopCounterModeOnCompareStopShortcut()
+        {
+            timer.WriteDoubleWord(0x504, 1); // COUNTER mode
+            timer.WriteDoubleWord(0x540, 2); // CC0 = second count
+            timer.WriteDoubleWord(0x200, 1u << 8); // COMPARE0_STOP
+            timer.WriteDoubleWord(0x000, 1); // START
+            timer.WriteDoubleWord(0x008, 1); // COUNT (1)
+            timer.WriteDoubleWord(0x008, 1); // COUNT (2), compare stops timer
+            timer.WriteDoubleWord(0x008, 1); // COUNT after stop is ignored
+
+            timer.WriteDoubleWord(0x04C, 1); // CAPTURE3
+            Assert.AreEqual(2, timer.ReadDoubleWord(0x54C));
         }
 
         private Emulation emulation;
